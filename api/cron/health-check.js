@@ -54,7 +54,9 @@ export default async function handler(req, res) {
     try { await kv.set('health:last', JSON.stringify(result)); } catch (e) { /* best-effort */ }
 
     for (const r of [...Object.values(result.providers), result.telegram]) {
-      if (r.status === 'ok' || r.status === 'unconfigured') continue;
+      // 'limited' (HTTP 429) is a normal free-tier condition, already shown in
+      // the saved health result; logging it as a warning only added noise.
+      if (r.status === 'ok' || r.status === 'unconfigured' || r.status === 'limited') continue;
       await logError(`health:${r.label.toLowerCase()}`, `${r.label} ${r.status}: ${r.detail}`, '', r.status === 'down' ? 'error' : 'warn');
     }
     if (!result.healthy) {

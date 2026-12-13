@@ -3,6 +3,7 @@ import * as cheerio from 'cheerio';
 import { kv } from '@vercel/kv';
 import { logError, errText, isOwner, buildErrorReport } from '../lib/errorlog.js';
 import { parseWebhooks, callWebhook } from '../lib/webhooks.js';
+import { getCooling, setCooling, cooldownSeconds } from '../lib/cooldown.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
@@ -1015,13 +1016,30 @@ export default async function handler(req, res) {
   // Groq's rules but not Gemini's, so strip those out for this call —
   // Gemini loses that specific tool-call detail but keeps the rest of
   // the conversation.
-  function sanitizeForGemini(msgs) {
-    return msgs.filter(m => m.role !== 'tool' && !(m.role === 'assistant' && m.tool_calls));
+  //
+  // Only OLD tool turns (before the current user message) are stripped. The
+  // tool calls made during THIS reply must stay: it used to strip those too,
+  // so when Gemini made a tool call, its next request looked identical to the
+  // first, it never saw the result, and it called the same tool again until
+  // the loop limit (a reminder could be created several times).
+  function sanitizeForGemini(msgs, keepFrom = msgs.length) {
+    return msgs.filter((m, idx) => idx >= keepFrom || (m.role !== 'tool' && !(m.role === 'assistant' && m.tool_calls)));
   }
 
   async function callGemini() {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+    const send = keepFrom => postLLM(url, GEMINI_KEY, { model: 'gemini-flash-latest', messages: sanitizeForGemini(messages, keepFrom), tools, tool_choice: 'auto' });
+    const thisTurn = messages.indexOf(userMessage); // where the current reply's own tool turns begin
     try {
-      return await postLLM('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', GEMINI_KEY, { model: 'gemini-flash-latest', messages: sanitizeForGemini(messages), tools, tool_choice: 'auto' });
+      const data = await send(thisTurn < 0 ? messages.length : thisTurn);
+      // If Gemini refuses the current turn's tool history (HTTP 400), fall back
+      // to the old behaviour for this one call: strip every tool turn.
+      const e = Array.isArray(data) ? data[0]?.error : data?.error;
+      const rejected = e && (e.code === 400 || e.status === 'INVALID_ARGUMENT');
+      if (rejected && thisTurn >= 0 && messages.slice(thisTurn).some(m => m.role === 'tool')) {
+        return await send(messages.length);
+      }
+      return data;
     } catch (e) {
       return { error: { message: e.message } };
     }
@@ -1065,7 +1083,15 @@ export default async function handler(req, res) {
       }
     }
 
-    let provider = visionFallbackToNvidia ? 'nvidia-vision' : 'groq'; // 'groq' | 'nvidia' | 'nvidia-vision' | 'gemini' — escalates forward only, never reverts within one reply
+    // Providers that just failed (rate limit / hang) are skipped for a short
+    // while so this message doesn't pay for the same failure again. Photo
+    // requests keep their own vision path and ignore this. If every provider
+    // is cooling, or Redis is unavailable, nothing is skipped (old behaviour).
+    const chainNames = ['groq', NVIDIA_KEY && 'nvidia', GEMINI_KEY && 'gemini'].filter(Boolean);
+    const cooling = imageBase64 ? {} : await getCooling(chainNames);
+    const firstReady = chainNames.find(n => !cooling[n]) || 'groq';
+
+    let provider = visionFallbackToNvidia ? 'nvidia-vision' : firstReady; // 'groq' | 'nvidia' | 'nvidia-vision' | 'gemini' — escalates forward only, never reverts within one reply
 
     // Groq, NVIDIA, and Gemini all format errors differently — Groq/NVIDIA
     // are expected to return { error: {...} } (standard OpenAI shape), while
@@ -1095,6 +1121,8 @@ export default async function handler(req, res) {
         const expected = e?.code === 'rate_limit_exceeded' || e?.code === 429 || e?.status === 'RESOURCE_EXHAUSTED' ||
           e?.code === 503 || e?.status === 'UNAVAILABLE' || e?.code === 'tool_use_failed' || e?.code === 'timeout';
         await logError(`llm:${provider}`, `${code}: ${errText(e) || 'no error detail returned'}`, '', expected ? 'warn' : 'error');
+        const coolFor = cooldownSeconds(provider, e);
+        if (coolFor) { cooling[provider] = true; await setCooling(provider, coolFor); }
       }
       return data;
     }
@@ -1136,15 +1164,17 @@ export default async function handler(req, res) {
       const isRL = e => e?.code === 'rate_limit_exceeded' || e?.code === 429 || e?.status === 'RESOURCE_EXHAUSTED' || e?.code === 'timeout';
       let isRateLimited = isRL(err);
       while (!data.choices && isRateLimited) {
-        let next = null;
+        // Candidates in order. Prefer one that is not cooling down; if every
+        // candidate is, still try the first (same as before cooldowns existed).
+        const candidates = [];
         if (provider === 'groq' && NVIDIA_KEY) {
           // Vision requests need NVIDIA's vision-capable model (kimi-k3),
           // not the regular text model (nemotron) — nemotron has no idea
           // what to do with an image and errors out.
-          next = imageBase64 ? 'nvidia-vision' : 'nvidia';
-        } else if (provider !== 'gemini' && GEMINI_KEY && i === 0) {
-          next = 'gemini';
+          candidates.push(imageBase64 ? 'nvidia-vision' : 'nvidia');
         }
+        if (provider !== 'gemini' && GEMINI_KEY && i === 0) candidates.push('gemini');
+        const next = candidates.find(c => !cooling[c]) || candidates[0] || null;
         if (!next) break; // end of the chain — nothing left to try
         provider = next;
         data = await callCurrentProvider();

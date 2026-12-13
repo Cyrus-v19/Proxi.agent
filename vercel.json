@@ -12,5 +12,10 @@
       "path": "/api/cron/proactive-check",
       "schedule": "0 14 * * *"
     }
-  ]
+  ],
+  "functions": {
+    "api/cron/health-check.js": {
+      "maxDuration": 30
+    }
+  }
 }

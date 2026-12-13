@@ -5,6 +5,7 @@ import mammoth from 'mammoth';
 import { Document, Packer, Paragraph } from 'docx';
 import { logError, errText, isOwner, buildErrorReport, clearErrors } from '../lib/errorlog.js';
 import { enableMonitor, disableMonitor, monitorStatus } from '../lib/monitor.js';
+import { trimHistory } from '../lib/history.js';
 
 // Everything below used to be the handler itself. It is now wrapped so that the
 // HTTP response is sent only AFTER cleanup (releasing this chat's lock, stopping
@@ -107,9 +108,8 @@ async function processUpdate(req, res, isTrustedInternalCall, ctl) {
           return { ...m, content: m.content.slice(0, MAX_MSG_CHARS) + ' [...trimmed from memory...]' };
         }
         return m;
-      })
-      .slice(-MAX_HISTORY_MESSAGES);
-    await kv.set(historyKey, trimmed);
+      });
+    await kv.set(historyKey, trimHistory(trimmed, MAX_HISTORY_MESSAGES));
   }
 
   // The agent only returns history when it actually answered. When it gave up
@@ -472,6 +472,9 @@ async function processUpdate(req, res, isTrustedInternalCall, ctl) {
       return;
     }
     if (data.reactionEmoji) await sendReaction(data.reactionEmoji);
+    // A reaction on its own IS the reply. Without this, a reaction with no
+    // text fell through to "Something went wrong." right after the emoji.
+    if (data.reactionEmoji && !data.fileContent && !data.imageUrl && !data.imageUrls?.length && !String(data.reply || '').trim() && !data.error) return;
     if (data.fileContent) {
       await sendDocument(data.fileContent, data.fileName, data.reply);
     } else if ((data.imageUrls && data.imageUrls.length) || data.imageUrl) {

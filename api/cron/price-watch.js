@@ -1,4 +1,6 @@
 import { recordAssistantMessage } from '../../lib/history.js';
+import { sendTelegramText } from '../../lib/telegram-send.js';
+import { logError } from '../../lib/errorlog.js';
 // Called repeatedly by a QStash recurring schedule (one per active alert)
 // every 30 minutes. Checks the live price via CoinGecko; if the target
 // condition is met, sends the alert and deletes its own schedule so it
@@ -24,9 +26,12 @@ export default async function handler(req, res) {
   // alerts once things recover. One missed check just means we check
   // again on the next scheduled run, which is already the safety net.
   try {
-    const priceRes = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(coinId)}&vs_currencies=usd`);
+    // CoinGecko ids are lowercase ("bitcoin"); "Bitcoin" used to return no
+    // data forever, so the alert silently never fired.
+    const coin = String(coinId).trim().toLowerCase();
+    const priceRes = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(coin)}&vs_currencies=usd`);
     const priceData = await priceRes.json();
-    const currentPrice = priceData[coinId]?.usd;
+    const currentPrice = priceData[coin]?.usd;
 
     if (currentPrice === undefined) {
       return res.status(200).json({ skipped: `No price data for ${coinId}` });
@@ -36,11 +41,13 @@ export default async function handler(req, res) {
 
     if (triggered) {
       const alertText = `Price alert: ${coinId} is now $${currentPrice}, which is ${direction} your target of $${targetPrice}.`;
-      await fetch(`https://api.telegram.org/bot${TOKEN}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: chatId, text: alertText })
-      });
+      const sent = await sendTelegramText(TOKEN, chatId, alertText);
+      if (!sent.ok) {
+        // Keep the schedule: it fires again in 30 minutes and tries again. It
+        // used to be deleted even when the alert never reached the chat.
+        await logError('price-watch', `Price alert for ${coinId} was NOT delivered (Telegram ${sent.status || 'no response'}): ${sent.detail}`, `chat ${chatId}`);
+        return res.status(200).json({ triggered: true, delivered: false, currentPrice });
+      }
       // So a reply like "ok what now?" has the alert to refer to.
       await recordAssistantMessage(chatId, alertText);
 

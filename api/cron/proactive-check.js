@@ -37,7 +37,18 @@ export default async function handler(req, res) {
     const data = await agentRes.json();
     const reply = (data.reply || '').trim();
 
-    if (!reply || reply.toUpperCase().includes('NOTHING')) {
+    // The agent only returns `history` when it really answered. When every AI
+    // service was limited or slow it returns a friendly error sentence ("I'm
+    // at my request limit...") as the reply — that must never be sent to the
+    // chat as if it were a proposal, or saved as something she said.
+    if (!data.history) {
+      return res.status(200).json({ proposed: false, skipped: 'the AI had no answer right now' });
+    }
+
+    // She was told to answer EXACTLY "NOTHING" when there is no idea. Match
+    // that at the start only, so a real suggestion that happens to contain the
+    // word "nothing" is no longer thrown away.
+    if (!reply || /^\W*NOTHING\b/i.test(reply)) {
       return res.status(200).json({ proposed: false });
     }
 
