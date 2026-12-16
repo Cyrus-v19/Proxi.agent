@@ -3,7 +3,7 @@ import * as cheerio from 'cheerio';
 import { kv } from '@vercel/kv';
 import { logError, errText, isOwner, buildErrorReport } from '../lib/errorlog.js';
 import { parseWebhooks, callWebhook } from '../lib/webhooks.js';
-import { getCooling, setCooling, cooldownSeconds } from '../lib/cooldown.js';
+import { getCooling, setCooling, cooldownSeconds, parseWaitSeconds } from '../lib/cooldown.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
@@ -1104,12 +1104,34 @@ export default async function handler(req, res) {
       return null;
     }
 
+    async function callProviderOnce() {
+      if (provider === 'nvidia-vision') return await callNvidiaVision();
+      if (provider === 'nvidia') return await callNvidia();
+      if (provider === 'gemini') return await callGemini();
+      return await callGroq(MODEL);
+    }
+
+    // Groq's per-minute token limit usually clears in a few seconds ("try again
+    // in 4.3s"). Waiting that long and asking Groq again is far better than
+    // dropping to NVIDIA and Gemini, which are slower, give different answers,
+    // and were both timing out when this happened — the user got an error even
+    // though Groq would have answered 5 seconds later. Only SHORT per-minute
+    // waits qualify (a daily limit asks for minutes and goes straight to the
+    // fallbacks), and at most twice per reply so it can't stall for long.
+    const GROQ_MAX_WAIT_S = 8;
+    let groqWaitsUsed = 0;
+
     async function callCurrentProvider() {
-      let data;
-      if (provider === 'nvidia-vision') data = await callNvidiaVision();
-      else if (provider === 'nvidia') data = await callNvidia();
-      else if (provider === 'gemini') data = await callGemini();
-      else data = await callGroq(MODEL);
+      let data = await callProviderOnce();
+      if (provider === 'groq' && !data?.choices && groqWaitsUsed < 2) {
+        const e = extractError(data);
+        const wait = e?.code === 'rate_limit_exceeded' ? parseWaitSeconds(e?.message) : null;
+        if (wait != null && wait <= GROQ_MAX_WAIT_S) {
+          groqWaitsUsed++;
+          await new Promise(r => setTimeout(r, Math.ceil(wait * 1000) + 400));
+          data = await callProviderOnce(); // if this fails too, it is logged below and the chain moves on
+        }
+      }
 
       // Every failed attempt goes in the error log, including ones the
       // fallback chain then recovers from. Rate limits, overloads and the

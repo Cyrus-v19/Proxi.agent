@@ -56,7 +56,24 @@ export default async function handler(req, res) {
     for (const r of [...Object.values(result.providers), result.telegram]) {
       // 'limited' (HTTP 429) is a normal free-tier condition, already shown in
       // the saved health result; logging it as a warning only added noise.
-      if (r.status === 'ok' || r.status === 'unconfigured' || r.status === 'limited') continue;
+      const streakKey = `health:streak:${r.label.toLowerCase()}`;
+      if (r.status === 'ok' || r.status === 'unconfigured' || r.status === 'limited') {
+        try { await kv.del(streakKey); } catch (e) { /* best-effort */ }
+        continue;
+      }
+      if (r.status === 'degraded') {
+        // 'degraded' means slow or briefly unreachable (a timeout, a 503
+        // "high demand"). Free tiers do this all day, and logging every hourly
+        // occurrence made one flaky provider fill the error log (23 Gemini
+        // warnings in one day). Log it only once it has lasted 3 checks in a
+        // row, then once every 12 hours while it keeps going. The latest result
+        // is still saved above and shown in the health report either way.
+        let n = 0;
+        try { n = await kv.incr(streakKey); await kv.expire(streakKey, 4 * 3600); } catch (e) { n = 3; /* can't count: log as before */ }
+        if (n !== 3 && !(n > 3 && n % 12 === 3)) continue;
+        await logError(`health:${r.label.toLowerCase()}`, `${r.label} ${r.status}: ${r.detail} (${n} checks in a row)`, '', 'warn');
+        continue;
+      }
       await logError(`health:${r.label.toLowerCase()}`, `${r.label} ${r.status}: ${r.detail}`, '', r.status === 'down' ? 'error' : 'warn');
     }
     if (!result.healthy) {

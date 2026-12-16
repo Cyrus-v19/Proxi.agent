@@ -164,6 +164,42 @@ await test('DIFFERENTIAL: failure sequence gives the same reply as the pushed ve
   assert.equal(a.body.reply, b.body.reply);
 });
 
+// ------------------------------------------------------------------ Groq short-wait retry
+const RLs = sec => ({ error: { code: 'rate_limit_exceeded', message: `Rate limit reached for model openai/gpt-oss-120b on tokens per minute (TPM): Limit 8000, Used 3115, Requested 5455. Please try again in ${sec}s.` } });
+await test('GROQ WAIT: a 0.2s limit -> waits, asks Groq AGAIN, Groq answers; NVIDIA/Gemini never touched, nothing logged, no cooldown', async () => {
+  const o = await run(newAgent, { script: { groq: [RLs(0.2), choice('groq answered after a short wait')] } });
+  assert.equal(o.body.reply, 'groq answered after a short wait'); assert.deepEqual(o.n, { groq: 2, nvidia: 0, gemini: 0 });
+  assert.ok(o.ms >= 550, 'did not wait: ' + o.ms);
+  assert.ok(![...store.keys()].some(k => k.startsWith('cool:')));
+  assert.equal((store.get('errorlog') || []).length, 0, 'an absorbed limit should not be logged');
+});
+await test('GROQ WAIT: the retry also limited -> logged, Groq cooled, chain moves on to NVIDIA (Groq asked exactly twice)', async () => {
+  const o = await run(newAgent, { script: { groq: [RLs(0.2), RLs(0.2)], nvidia: [choice('nvidia')] } });
+  assert.equal(o.body.reply, 'nvidia'); assert.deepEqual(o.n, { groq: 2, nvidia: 1, gemini: 0 }); assert.ok(store.has('cool:groq'));
+  assert.equal((store.get('errorlog') || []).length, 1);
+});
+await test('GROQ WAIT: a LONG wait (14s, or minutes for a daily limit) is NOT waited for: straight to the fallback', async () => {
+  let o = await run(newAgent, { script: { groq: [RLs(14.2)], nvidia: [choice('n')] } });
+  assert.equal(o.body.reply, 'n'); assert.deepEqual(o.n, { groq: 1, nvidia: 1, gemini: 0 }); assert.ok(o.ms < 500, 'waited ' + o.ms);
+  o = await run(newAgent, { script: { groq: [{ error: { code: 'rate_limit_exceeded', message: 'tokens per day (TPD): Limit 200000. Please try again in 12m3.5s.' } }], nvidia: [choice('n2')] } });
+  assert.equal(o.body.reply, 'n2'); assert.deepEqual(o.n, { groq: 1, nvidia: 1, gemini: 0 }); assert.equal(ttls.get('cool:groq'), 300);
+});
+await test('GROQ WAIT: only for a parsable per-minute limit; 503 and "no wait given" go straight to the normal path', async () => {
+  let o = await run(newAgent, { script: { groq: [{ error: { code: 'rate_limit_exceeded', message: 'slow down' }, }], nvidia: [choice('n')] } });
+  assert.deepEqual(o.n, { groq: 1, nvidia: 1, gemini: 0 });
+  o = await run(newAgent, { script: { groq: [{ error: { code: 503, message: 'overloaded, try again in 1s' }, }, { error: { code: 503, message: 'x' } }] } });
+  assert.equal(o.n.nvidia, 0, 'a 503 is not a rate limit, so no escalation: ' + JSON.stringify(o.n)); assert.ok(o.ms < 500);
+});
+await test('GROQ WAIT: at most 2 waits per reply (the 3rd limit goes to the fallback without waiting)', async () => {
+  const dt = n => choice(null, [tc('get_current_datetime', {}, 'c' + n)]);
+  const o = await run(newAgent, { script: { groq: [dt(1), RLs(0.1), dt(2), RLs(0.1), dt(3), RLs(0.1)], nvidia: [choice('end')] } });
+  assert.equal(o.body.reply, 'end'); assert.deepEqual(o.n, { groq: 6, nvidia: 1, gemini: 0 });
+});
+await test('GROQ WAIT: the tool_use_failed retry and Gemini 503 retry still behave (no interference)', async () => {
+  const o = await run(newAgent, { script: { groq: [{ error: { code: 'tool_use_failed', message: 'bad' } }, choice('fine')] } });
+  assert.equal(o.body.reply, 'fine'); assert.deepEqual(o.n, { groq: 2, nvidia: 0, gemini: 0 });
+});
+
 const failed = results.filter(r => r[1] !== 'PASS' && r[1] !== 'SKIP');
 for (const r of results) console.log((r[1] === 'PASS' || r[1] === 'SKIP') ? r[1] + ' ' + r[0] : 'FAIL ' + r[0] + '\n      ' + r[1]);
 console.log(`\n${results.length - failed.length}/${results.length} passed (${results.filter(r => r[1] === 'SKIP').length} skipped)`);
