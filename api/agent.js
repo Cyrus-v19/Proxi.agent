@@ -967,6 +967,15 @@ export default async function handler(req, res) {
     userMessage
   ];
 
+  // Saved history must not carry NVIDIA's reasoning text (see the nvidia-vision
+  // note in the loop): Groq and Gemini reject fields they don't know.
+  function forSave(list) {
+    return list.map(m => {
+      if (m && typeof m === 'object' && 'reasoning_content' in m) { const { reasoning_content, ...rest } = m; return rest; }
+      return m;
+    });
+  }
+
   // None of the provider calls below used to have a time limit, so a provider
   // that accepted the request but never answered (the NVIDIA free tier does
   // this under load) held the whole reply — and every later tool-loop step,
@@ -984,7 +993,22 @@ export default async function handler(req, res) {
         body: JSON.stringify(payload),
         signal: controller.signal
       });
-      return await r.json();
+      const body = await r.json();
+      // A provider can answer with something that is neither an answer nor a
+      // readable error (an empty object, or a {detail: ...} / {title: ...}
+      // shape instead of {error: {...}}). That used to be logged as "no error
+      // detail returned", which hid the real cause. Wrap it so the HTTP status
+      // and the start of the body are kept.
+      if (!body?.choices) {
+        const e = Array.isArray(body) ? body[0]?.error : body?.error;
+        const readable = e && (e.message || e.code != null || e.status);
+        if (!readable) {
+          let snippet = '';
+          try { snippet = JSON.stringify(body); } catch (_) { snippet = String(body); }
+          return { error: { code: r.status, message: `HTTP ${r.status} with no answer: ${String(snippet).slice(0, 250)}` } };
+        }
+      }
+      return body;
     } catch (e) {
       if (e?.name === 'AbortError') return { error: { code: 'timeout', message: `No answer within ${Math.round(LLM_TIMEOUT_MS / 1000)}s` } };
       throw e;
@@ -1204,6 +1228,21 @@ export default async function handler(req, res) {
         isRateLimited = isRL(err);
       }
 
+      // Photo requests: if NVIDIA's vision model failed for ANY reason (not just
+      // a rate limit), Gemini can read images too. Without this the user got an
+      // error reply even though a working vision provider was never tried. Same
+      // rule as the text chain: Gemini only at the start of a reply (i === 0).
+      if (!data.choices && provider === 'nvidia-vision' && GEMINI_KEY && i === 0) {
+        provider = 'gemini';
+        data = await callCurrentProvider();
+        err = extractError(data);
+        if (!data.choices && (err?.code === 503 || err?.status === 'UNAVAILABLE')) {
+          data = await callCurrentProvider();
+          err = extractError(data);
+        }
+        isRateLimited = isRL(err);
+      }
+
       // Catch-all: any error shape we haven't specifically handled above
       // (a provider's own internal 500s, unexpected new error formats, etc).
       // Rather than adding another one-off patch each time a new shape
@@ -1251,6 +1290,13 @@ export default async function handler(req, res) {
       // later in this same loop and from persisted memory on future turns.
       const cleanChoice = { role: choice.role, content: choice.content };
       if (choice.tool_calls) cleanChoice.tool_calls = choice.tool_calls;
+      // NVIDIA's kimi-k3 (the photo model) always "thinks" and wants that
+      // reasoning text sent back with its own tool calls. Keep it for that
+      // provider only, for this reply; it is removed again before the history
+      // is saved (see forSave) so Groq and Gemini never see it.
+      if (provider === 'nvidia-vision' && choice.tool_calls && typeof choice.reasoning_content === 'string') {
+        cleanChoice.reasoning_content = choice.reasoning_content;
+      }
       messages.push(cleanChoice);
 
       if (choice.tool_calls) {
@@ -1326,9 +1372,9 @@ export default async function handler(req, res) {
       }
 
       // no more tool calls — final answer
-      return res.status(200).json({ reply: choice.content, imageUrl: lastImageUrl, imageUrls: lastImageUrls, reactionEmoji: lastReactionEmoji, fileContent: pendingFile?.content, fileName: pendingFile?.filename, spreadsheetEdits: pendingSpreadsheetEdits, docxText: pendingDocxText, history: messages });
+      return res.status(200).json({ reply: choice.content, imageUrl: lastImageUrl, imageUrls: lastImageUrls, reactionEmoji: lastReactionEmoji, fileContent: pendingFile?.content, fileName: pendingFile?.filename, spreadsheetEdits: pendingSpreadsheetEdits, docxText: pendingDocxText, history: forSave(messages) });
     }
-    return res.status(200).json({ reply: "That needed more steps than I could finish in one go — try asking again, maybe broken into a smaller request.", imageUrl: lastImageUrl, imageUrls: lastImageUrls, reactionEmoji: lastReactionEmoji, fileContent: pendingFile?.content, fileName: pendingFile?.filename, spreadsheetEdits: pendingSpreadsheetEdits, docxText: pendingDocxText, history: messages });
+    return res.status(200).json({ reply: "That needed more steps than I could finish in one go — try asking again, maybe broken into a smaller request.", imageUrl: lastImageUrl, imageUrls: lastImageUrls, reactionEmoji: lastReactionEmoji, fileContent: pendingFile?.content, fileName: pendingFile?.filename, spreadsheetEdits: pendingSpreadsheetEdits, docxText: pendingDocxText, history: forSave(messages) });
   } catch (err) {
     await logError('agent', `Unhandled exception: ${err.message}`);
     return res.status(500).json({ error: err.message });
