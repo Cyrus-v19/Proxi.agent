@@ -870,7 +870,7 @@ export default async function handler(req, res) {
       '- Runtime: Node.js, deployed as Vercel serverless functions (not Python/FastAPI).',
       '- Entry point: api/telegram.js acknowledges Telegram instantly, then dispatches the real work to api/telegram-worker.js via Upstash QStash (to dodge Vercel Hobby\'s ~10s function timeout).',
       '- Core reasoning loop: api/agent.js — a real tool-calling loop (function calling), not a raw text passthrough.',
-      `- LLM provider chain (escalates on rate-limit, forward-only): Groq (${MODEL}, primary) -> NVIDIA NIM (nemotron-3.5-lightning) -> Gemini (gemini-flash-latest). Photos are first described by a vision model (Groq vision model -> Gemini -> NVIDIA kimi-k3), then answered by that chain with all tools. No OpenAI/gpt-4o-mini involved anywhere.`,
+      `- LLM provider chain (escalates on rate-limit, forward-only): Groq (${MODEL}, primary) -> NVIDIA NIM (nemotron-3.5-lightning) -> Gemini (gemini-flash-latest). Photos are first described by a vision model (Groq vision model -> Gemini -> NVIDIA Llama vision), then answered by that chain with all tools. No OpenAI/gpt-4o-mini involved anywhere.`,
       '- Storage: Upstash Redis (via @vercel/kv) for conversation history, notes, long-term memory, code-run sessions, and shared location. No config.yaml, no state.json, no local files.',
       '- Scheduling: Upstash QStash for one-off reminders, recurring reminders, and price alerts (self-deleting once triggered).',
       '- Search/news/images/places: Serper.dev. Image generation: Pollinations.ai. Charts: QuickChart.io. QR codes: goqr.me.',
@@ -1070,8 +1070,8 @@ export default async function handler(req, res) {
   // accepts per minute (7,000), so the direct way failed every time. Instead a
   // small request with ONLY the photo (no tools, no long instructions) gets a
   // text description, and the normal text chain then answers using that text
-  // with every tool available. Providers are tried in order of speed; the
-  // slow always-thinking NVIDIA model is the last resort.
+  // with every tool available. Providers are tried in order of speed; NVIDIA
+  // is the last resort.
   async function describePhoto() {
     const note = String(message || '').slice(0, 300);
     const ask = 'Describe this photo so that someone who cannot see it could picture it and search for it: what it is, colors, shapes, materials, any visible text, logos, brand or model names, and the setting. Be concrete and only say what is visible. Under 180 words, plain text.' + (note ? ` The user's note about it: "${note}"` : '');
@@ -1081,8 +1081,17 @@ export default async function handler(req, res) {
       const m = await pickVisionModel();
       if (m) attempts.push({ name: 'groq', url: 'https://api.groq.com/openai/v1/chat/completions', key: GROQ_KEY, model: m, ms: 15000 });
     }
-    if (GEMINI_KEY) attempts.push({ name: 'gemini', url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', key: GEMINI_KEY, model: 'gemini-flash-latest', ms: 15000 });
-    if (NVIDIA_KEY) attempts.push({ name: 'nvidia-vision', url: 'https://integrate.api.nvidia.com/v1/chat/completions', key: NVIDIA_KEY, model: 'moonshotai/kimi-k3', ms: 25000 });
+    // Gemini's free quota is per model, so a lighter model is a second chance
+    // when the main one is out of quota.
+    if (GEMINI_KEY) for (const m of ['gemini-flash-latest', 'gemini-flash-lite-latest']) {
+      attempts.push({ name: 'gemini', url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', key: GEMINI_KEY, model: m, ms: 15000 });
+    }
+    // NVIDIA retires models without much notice (moonshotai/kimi-k3 answered
+    // "410 Gone" after its end-of-life date), so several are listed and each
+    // failure just moves on to the next one.
+    if (NVIDIA_KEY) for (const m of ['meta/llama-3.2-11b-vision-instruct', 'meta/llama-3.2-90b-vision-instruct']) {
+      attempts.push({ name: 'nvidia-vision', url: 'https://integrate.api.nvidia.com/v1/chat/completions', key: NVIDIA_KEY, model: m, ms: 15000 });
+    }
     for (const a of attempts) {
       try {
         const data = await postLLM(a.url, a.key, { model: a.model, messages: msgs }, a.ms);

@@ -1,5 +1,5 @@
 // Photos are read in two steps: a small tool-free request describes the photo
-// (Groq vision -> Gemini -> NVIDIA kimi-k3), then the normal text chain answers.
+// (Groq vision -> Gemini -> NVIDIA Llama vision), then the normal text chain answers.
 import assert from 'node:assert/strict';
 import { store, ttls, state } from '@vercel/kv';
 import agent from '../api/agent.js';
@@ -60,16 +60,29 @@ await test('no Groq vision model at all -> Gemini describes', async () => {
   const o = await run({ groqVision: false, script: { gemini: [choice('desc from gemini')], groq: [choice('final')] } });
   assert.equal(o.body.reply, 'final'); assert.equal(o.n.gemini, 1); assert.equal(o.n.groq, 1);
 });
-await test('Groq and Gemini both fail -> NVIDIA kimi-k3 describes (last resort)', async () => {
-  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [{ error: { code: 429, message: 'quota' } }], nvidia: [choice('kimi desc')] } });
-  assert.equal(o.body.reply, 'final'); assert.equal(o.reqs.nvidia[0].model, 'moonshotai/kimi-k3'); assert.ok(!('tools' in o.reqs.nvidia[0]));
+const GONE = { __status: 410, body: { type: 'about:blank', title: 'Gone', status: 410, detail: "The model 'moonshotai/kimi-k3' has reached its end of life" } };
+const QUOTA = { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'You exceeded your current quota' } };
+await test('Gemini main model out of quota -> the lighter Gemini model describes', async () => {
+  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [QUOTA, choice('lite description')] } });
+  assert.equal(o.body.reply, 'final'); assert.equal(o.n.gemini, 2); assert.equal(o.n.nvidia, 0);
+  assert.equal(o.reqs.gemini[0].model, 'gemini-flash-latest'); assert.equal(o.reqs.gemini[1].model, 'gemini-flash-lite-latest');
+  assert.ok(hasImage(o.reqs.gemini[1]) && !('tools' in o.reqs.gemini[1]));
+});
+await test('Groq and both Gemini models fail -> NVIDIA Llama vision describes (last resort)', async () => {
+  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [QUOTA, QUOTA], nvidia: [choice('llama desc')] } });
+  assert.equal(o.body.reply, 'final'); assert.equal(o.reqs.nvidia[0].model, 'meta/llama-3.2-11b-vision-instruct'); assert.ok(!('tools' in o.reqs.nvidia[0]) && hasImage(o.reqs.nvidia[0]));
+});
+await test('NVIDIA first model is gone (410, the real error shape) -> next NVIDIA model is tried; the 410 detail is logged', async () => {
+  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [QUOTA, QUOTA], nvidia: [GONE, choice('90b desc')] } });
+  assert.equal(o.body.reply, 'final'); assert.equal(o.n.nvidia, 2); assert.equal(o.reqs.nvidia[1].model, 'meta/llama-3.2-90b-vision-instruct');
+  assert.ok(o.log.includes('HTTP 410') && o.log.includes('end of life'), o.log);
 });
 await test('Gemini answers an unreadable {} while describing -> real cause logged, next provider used', async () => {
-  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [{}], nvidia: [choice('kimi desc')] } });
+  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [{}, QUOTA], nvidia: [choice('llama desc')] } });
   assert.equal(o.body.reply, 'final'); assert.ok(o.log.includes('HTTP 200 with no answer'), o.log); assert.ok(o.log.includes('describing a photo'));
 });
 await test('every vision provider fails -> plain message, error logged, text chain NOT called', async () => {
-  const o = await run({ script: { groq: [TOOBIG], gemini: [{}], nvidia: [{ __status: 404, body: { detail: 'nope' } }] } });
+  const o = await run({ script: { groq: [TOOBIG], gemini: [{}, QUOTA], nvidia: [GONE, GONE] } });
   assert.match(o.body.reply, /can't look at photos/); assert.ok(!o.body.reply.includes('{'));
   assert.equal(o.n.groq, 1); assert.ok(o.log.includes('Gave up on a photo'), o.log);
 });
