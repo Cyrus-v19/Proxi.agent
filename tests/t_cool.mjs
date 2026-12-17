@@ -149,14 +149,14 @@ await test('Redis HANGS: request still completes (cooldown lookup gives up after
   state.hang = false;
   assert.equal(o.body.reply, 'ok despite hang'); assert.ok(o.ms < 5000, 'took ' + o.ms);
 });
-await test('PHOTO request ignores cooldowns (vision path unchanged)', async () => {
-  const o = await run(newAgent, { body: { imageBase64: 'AAAA' }, setup: async () => { await setCooling('groq', 100); }, script: { groq: [choice('a photo of a box')] } });
-  assert.equal(o.body.reply, 'a photo of a box'); assert.deepEqual(o.n, { groq: 1, nvidia: 0, gemini: 0 });
+await test('PHOTO: describing the photo ignores cooldowns; the answer step then skips the cooling provider', async () => {
+  const o = await run(newAgent, { body: { imageBase64: 'AAAA' }, setup: async () => { await setCooling('groq', 100); }, script: { groq: [choice('a brown box')], nvidia: [choice('final answer')] } });
+  assert.equal(o.body.reply, 'final answer'); assert.deepEqual(o.n, { groq: 1, nvidia: 1, gemini: 0 });
   assert.equal(o.reqs.groq[0].model, 'vision-x');
 });
-await test('PHOTO request, Groq limited: still escalates to NVIDIA vision (kimi) as before', async () => {
-  const o = await run(newAgent, { body: { imageBase64: 'AAAA' }, script: { groq: [RL14], nvidia: [choice('kimi sees a box')] } });
-  assert.equal(o.body.reply, 'kimi sees a box'); assert.equal(o.reqs.nvidia[0].model, 'moonshotai/kimi-k3');
+await test('PHOTO, Groq limited on the answer step: escalates to the NVIDIA TEXT model (not kimi)', async () => {
+  const o = await run(newAgent, { body: { imageBase64: 'AAAA' }, script: { groq: [choice('a brown box'), RL14], nvidia: [choice('nvidia answer')] } });
+  assert.equal(o.body.reply, 'nvidia answer'); assert.equal(o.reqs.nvidia[0].model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
 });
 await test('DIFFERENTIAL: failure sequence gives the same reply as the pushed version (Groq limit -> NVIDIA)', async () => { needBase();
   const a = await run(oldAgent, { script: { groq: [RL14], nvidia: [choice('same')] } });

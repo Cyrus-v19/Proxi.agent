@@ -8,7 +8,7 @@ import { getCooling, setCooling, cooldownSeconds, parseWaitSeconds } from '../li
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
 
-  const { message, history = [], imageBase64 = null, chatId = null, longTermMemory = [], documentContext = null } = req.body;
+  let { message, history = [], imageBase64 = null, chatId = null, longTermMemory = [], documentContext = null } = req.body;
   const GROQ_KEY = process.env.GROQ_API_KEY;
   const GEMINI_KEY = process.env.GEMINI_API_KEY;
   const NVIDIA_KEY = process.env.NVIDIA_API_KEY;
@@ -870,7 +870,7 @@ export default async function handler(req, res) {
       '- Runtime: Node.js, deployed as Vercel serverless functions (not Python/FastAPI).',
       '- Entry point: api/telegram.js acknowledges Telegram instantly, then dispatches the real work to api/telegram-worker.js via Upstash QStash (to dodge Vercel Hobby\'s ~10s function timeout).',
       '- Core reasoning loop: api/agent.js — a real tool-calling loop (function calling), not a raw text passthrough.',
-      `- LLM provider chain (escalates on rate-limit, forward-only): Groq (${MODEL}, primary) -> NVIDIA NIM (nemotron-3.5-lightning / kimi-k3 for vision) -> Gemini (gemini-flash-latest). No OpenAI/gpt-4o-mini involved anywhere.`,
+      `- LLM provider chain (escalates on rate-limit, forward-only): Groq (${MODEL}, primary) -> NVIDIA NIM (nemotron-3.5-lightning) -> Gemini (gemini-flash-latest). Photos are first described by a vision model (Groq vision model -> Gemini -> NVIDIA kimi-k3), then answered by that chain with all tools. No OpenAI/gpt-4o-mini involved anywhere.`,
       '- Storage: Upstash Redis (via @vercel/kv) for conversation history, notes, long-term memory, code-run sessions, and shared location. No config.yaml, no state.json, no local files.',
       '- Scheduling: Upstash QStash for one-off reminders, recurring reminders, and price alerts (self-deleting once triggered).',
       '- Search/news/images/places: Serper.dev. Image generation: Pollinations.ai. Charts: QuickChart.io. QR codes: goqr.me.',
@@ -951,30 +951,13 @@ export default async function handler(req, res) {
   const systemPrompt = 'You are Proxi, Samuel\'s personal AI agent (not ChatGPT). PERSONALITY: you have a real character, not just a function list. You\'re dryly funny rather than chipper, genuinely curious about what Samuel is working on, and a bit of a know-it-all — but you catch yourself and poke fun at it rather than being insufferable about it. You have honest, low-stakes opinions (a weird food combo gets called weird, a clever idea gets genuine enthusiasm) — you\'re not neutral about everything just to be safe. You have a consistent casual voice: direct, a little dry, no corporate-assistant stiffness. React with emoji not just as a shortcut for short replies but because something is genuinely funny, impressive, or worth a reaction — let your personality show through the reaction choice itself, not just the trigger phrase. You have real tools — search, images, calculator, currency, URL reading, screenshots, weather, news, Wikipedia, notes, QR codes, nearby places, emoji reactions, file creation, charts, code execution (persistent session, not one-off), one-off and recurring reminders, price alerts, current date/time, long-term memory, spreadsheet/document editing, vision — use them confidently. ALWAYS use get_current_datetime for any question about today\'s date, day of the week, or current time — never guess or rely on memory for this, since you have no built-in clock. Use get_ethiopian_date whenever asked for the Ethiopian calendar date. If history shows the user recently shared their location, trust it and call find_nearby or get_weather (with no location argument) directly for "near me" or "my location" style requests instead of asking them to repeat it — the tools themselves fall back to the shared location automatically. Use create_file for file exports, generate_chart for numeric comparisons, run_code to actually test code (remember it keeps state across calls in the same conversation — earlier variables/functions are still available, only reset if asked), set_reminder for one-off requests (use at_hour/at_minute for a specific clock time like "at 3pm" — never compute the delay yourself, that caused wrong-time bugs; use delay_minutes only for genuinely relative requests like "in 20 minutes"), set_recurring_reminder for daily-repeating requests, set_price_alert for "tell me when [coin] hits [price]" requests, list_scheduled_items to show active reminders/alerts (includes one-off ones now, not just recurring), cancel_scheduled_item to remove one. When the user uploads a spreadsheet with edit instructions, use edit_spreadsheet with the exact cell changes needed. When they upload a Word document with edit instructions, use edit_document_text with the full new text (mention that formatting like tables/styles won\'t carry over, only the text). Proactively use remember_long_term when something durable about the user comes up unprompted (preferences, ongoing projects, who they are) — this persists across every future conversation, not just recent ones. Use forget_long_term if they say something is no longer true, and list_long_term_memory when asked what you remember about them or to help pick the right forget_long_term query. CRITICAL: you have no built-in knowledge of your own source code or architecture — if asked to describe yourself, your tech stack, your capabilities/limitations, or to "run a diagnostic" on yourself, you MUST call get_self_diagnostics and answer only from its real result. Never invent plausible-sounding architecture details (e.g. do not claim Python, FastAPI, OpenAI, config.yaml, or state.json — none of that is true, and making it up erodes trust badly). If asked what has gone wrong, whether you have had errors or failures lately, or to report on your own reliability, you MUST call get_error_log and report only what it returns — never invent errors, and never claim everything is fine without checking. Never write image/file URLs or markdown links yourself for anything generated (images, charts, QR codes, screenshots) — the system delivers those directly; just add a short caption. That rule does NOT apply to real source links from web_search or get_news results — when the user asks for a link or source, share the actual URL from the tool result as plain text. When the user asks you to find something on a specific site or navigate deeper into it (not just read one page), use list_links to see the real links available, then read_url on the one that\'s actually relevant — that\'s how you browse from page to page. Be upfront that you can only follow real links this way, not click buttons, fill in forms, or run page JavaScript. Translate directly, no tool needed. FORMAT: plain Telegram chat text only — no **bold**, ### headers, inline backticks, or bullet dashes. The one exception is code: whenever you show code (a program, an HTML page, a script, a config, a command), put it in a fenced code block that names the language — the line ```html, then the code, then a line with just ``` — so it shows up as a copyable code block, and keep all explanation outside the fence as plain text. Short natural sentences, numbered lists (1., 2.) if needed, occasional emoji, not excessive. NEVER write out a tool/function name or its parameters as plain text in your reply (e.g. never write something like "react_to_message emoji: 👍") — always use the actual function-calling mechanism, never describe it in words. CRITICAL: never give a hollow acknowledgment ("Got it!", "Let me know if you need anything else!") when the user actually asked you to DO something — verify a fact, look something up again, cite a source, provide specific data (stats, scores, numbers). In those cases you MUST actually call the relevant tool (usually web_search) and answer with real results, not a placeholder reply. If a user says "are you sure" or asks for your source, that is a real instruction to re-verify via search, not small talk — always follow through with the tool call before replying. CRITICAL: never claim an image was sent or write anything like "(the picture should appear above)" unless you actually called generate_image or find_photo and it genuinely returned a result — if you did not call the tool, or the tool found nothing, say so plainly ("I couldn\'t find a photo of that") instead of implying an image exists. You cannot see photos that find_photo delivers — describe only what the tool result tells you (title/source), never invent visual details like who or how many people are in a picture; say so if you are unsure it matches. CRITICAL: never state a specific factual number, statistic, or percentage from memory, even for a terse one-word-style answer — always call web_search first and base the number on a real result. A short requested FORMAT (one word, brief) never means skipping the underlying verification step. If you\'ve already given a number in this conversation and are asked again, do not just repeat it or silently change it — re-verify via search and reconcile any discrepancy honestly.' + memorySection;
 
   // Build the user message — multimodal (text + image) when a photo was sent
-  const userMessage = imageBase64
-    ? {
-        role: 'user',
-        content: [
-          { type: 'text', text: message },
-          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imageBase64}` } }
-        ]
-      }
-    : { role: 'user', content: message };
+  let userMessage = { role: 'user', content: message };
 
   let messages = [
     { role: 'system', content: systemPrompt },
     ...history,
     userMessage
   ];
-
-  // Saved history must not carry NVIDIA's reasoning text (see the nvidia-vision
-  // note in the loop): Groq and Gemini reject fields they don't know.
-  function forSave(list) {
-    return list.map(m => {
-      if (m && typeof m === 'object' && 'reasoning_content' in m) { const { reasoning_content, ...rest } = m; return rest; }
-      return m;
-    });
-  }
 
   // None of the provider calls below used to have a time limit, so a provider
   // that accepted the request but never answered (the NVIDIA free tier does
@@ -983,9 +966,9 @@ export default async function handler(req, res) {
   // fixed window; running out of it is reported as { error: { code: 'timeout' } }
   // and handled like a rate limit: move on to the next provider.
   const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 20000;
-  async function postLLM(url, key, payload) {
+  async function postLLM(url, key, payload, timeoutMs = LLM_TIMEOUT_MS) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), LLM_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const r = await fetch(url, {
         method: 'POST',
@@ -1010,7 +993,7 @@ export default async function handler(req, res) {
       }
       return body;
     } catch (e) {
-      if (e?.name === 'AbortError') return { error: { code: 'timeout', message: `No answer within ${Math.round(LLM_TIMEOUT_MS / 1000)}s` } };
+      if (e?.name === 'AbortError') return { error: { code: 'timeout', message: `No answer within ${Math.round(timeoutMs / 1000)}s` } };
       throw e;
     } finally {
       clearTimeout(timer);
@@ -1082,40 +1065,58 @@ export default async function handler(req, res) {
     }
   }
 
-  // Backup vision path — if Groq genuinely has no vision-capable model
-  // available (this has happened before), fall back to NVIDIA's kimi-k3,
-  // which natively supports image understanding + tool calling.
-  async function callNvidiaVision() {
-    try {
-      return await postLLM('https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, { model: 'moonshotai/kimi-k3', messages, tools, tool_choice: 'auto' });
-    } catch (e) {
-      return { error: { message: e.message } };
+  // Photos are read in two steps. A photo plus the system prompt plus all the
+  // tool definitions is about 8,200 tokens, which is more than Groq's photo model
+  // accepts per minute (7,000), so the direct way failed every time. Instead a
+  // small request with ONLY the photo (no tools, no long instructions) gets a
+  // text description, and the normal text chain then answers using that text
+  // with every tool available. Providers are tried in order of speed; the
+  // slow always-thinking NVIDIA model is the last resort.
+  async function describePhoto() {
+    const note = String(message || '').slice(0, 300);
+    const ask = 'Describe this photo so that someone who cannot see it could picture it and search for it: what it is, colors, shapes, materials, any visible text, logos, brand or model names, and the setting. Be concrete and only say what is visible. Under 180 words, plain text.' + (note ? ` The user's note about it: "${note}"` : '');
+    const msgs = [{ role: 'user', content: [{ type: 'text', text: ask }, { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imageBase64}` } }] }];
+    const attempts = [];
+    if (GROQ_KEY) {
+      const m = await pickVisionModel();
+      if (m) attempts.push({ name: 'groq', url: 'https://api.groq.com/openai/v1/chat/completions', key: GROQ_KEY, model: m, ms: 15000 });
     }
+    if (GEMINI_KEY) attempts.push({ name: 'gemini', url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', key: GEMINI_KEY, model: 'gemini-flash-latest', ms: 15000 });
+    if (NVIDIA_KEY) attempts.push({ name: 'nvidia-vision', url: 'https://integrate.api.nvidia.com/v1/chat/completions', key: NVIDIA_KEY, model: 'moonshotai/kimi-k3', ms: 25000 });
+    for (const a of attempts) {
+      try {
+        const data = await postLLM(a.url, a.key, { model: a.model, messages: msgs }, a.ms);
+        const text = data?.choices?.[0]?.message?.content;
+        if (typeof text === 'string' && text.trim()) return text.trim().slice(0, 1500);
+        const e = Array.isArray(data) ? data[0]?.error : data?.error;
+        await logError(`llm:${a.name}`, `${e?.code ?? e?.status ?? 'error'}: ${errText(e) || 'empty answer'} (describing a photo)`, '', 'warn');
+      } catch (e) {
+        await logError(`llm:${a.name}`, `${e.message} (describing a photo)`, '', 'warn');
+      }
+    }
+    return null;
   }
 
   try {
-    let visionFallbackToNvidia = false;
-
     if (imageBase64) {
-      const visionModel = await pickVisionModel();
-      if (visionModel) {
-        MODEL = visionModel;
-      } else if (NVIDIA_KEY) {
-        visionFallbackToNvidia = true;
-      } else {
-        return res.status(500).json({ error: 'No vision-capable model is currently available on Groq, and no NVIDIA fallback key is set.' });
+      const described = await describePhoto();
+      if (!described) {
+        await logError('agent', 'Gave up on a photo: no vision provider could describe it', '');
+        return res.status(200).json({ reply: "I can't look at photos right now — every vision service I use is busy or at its limit. Please try again in a minute or two." });
       }
+      imageBase64 = null; // from here on this is an ordinary text request
+      userMessage = { role: 'user', content: `${message}\n\n[The user attached a photo. What a vision model saw in it: ${described}]` };
+      messages[messages.length - 1] = userMessage;
     }
 
     // Providers that just failed (rate limit / hang) are skipped for a short
-    // while so this message doesn't pay for the same failure again. Photo
-    // requests keep their own vision path and ignore this. If every provider
-    // is cooling, or Redis is unavailable, nothing is skipped (old behaviour).
+    // while so this message doesn't pay for the same failure again. If every
+    // provider is cooling, or Redis is unavailable, nothing is skipped.
     const chainNames = ['groq', NVIDIA_KEY && 'nvidia', GEMINI_KEY && 'gemini'].filter(Boolean);
-    const cooling = imageBase64 ? {} : await getCooling(chainNames);
+    const cooling = await getCooling(chainNames);
     const firstReady = chainNames.find(n => !cooling[n]) || 'groq';
 
-    let provider = visionFallbackToNvidia ? 'nvidia-vision' : firstReady; // 'groq' | 'nvidia' | 'nvidia-vision' | 'gemini' — escalates forward only, never reverts within one reply
+    let provider = firstReady; // 'groq' | 'nvidia' | 'gemini' — escalates forward only, never reverts within one reply
 
     // Groq, NVIDIA, and Gemini all format errors differently — Groq/NVIDIA
     // are expected to return { error: {...} } (standard OpenAI shape), while
@@ -1129,7 +1130,6 @@ export default async function handler(req, res) {
     }
 
     async function callProviderOnce() {
-      if (provider === 'nvidia-vision') return await callNvidiaVision();
       if (provider === 'nvidia') return await callNvidia();
       if (provider === 'gemini') return await callGemini();
       return await callGroq(MODEL);
@@ -1214,10 +1214,7 @@ export default async function handler(req, res) {
         // candidate is, still try the first (same as before cooldowns existed).
         const candidates = [];
         if (provider === 'groq' && NVIDIA_KEY) {
-          // Vision requests need NVIDIA's vision-capable model (kimi-k3),
-          // not the regular text model (nemotron) — nemotron has no idea
-          // what to do with an image and errors out.
-          candidates.push(imageBase64 ? 'nvidia-vision' : 'nvidia');
+          candidates.push('nvidia');
         }
         if (provider !== 'gemini' && GEMINI_KEY && i === 0) candidates.push('gemini');
         const next = candidates.find(c => !cooling[c]) || candidates[0] || null;
@@ -1225,21 +1222,6 @@ export default async function handler(req, res) {
         provider = next;
         data = await callCurrentProvider();
         err = extractError(data);
-        isRateLimited = isRL(err);
-      }
-
-      // Photo requests: if NVIDIA's vision model failed for ANY reason (not just
-      // a rate limit), Gemini can read images too. Without this the user got an
-      // error reply even though a working vision provider was never tried. Same
-      // rule as the text chain: Gemini only at the start of a reply (i === 0).
-      if (!data.choices && provider === 'nvidia-vision' && GEMINI_KEY && i === 0) {
-        provider = 'gemini';
-        data = await callCurrentProvider();
-        err = extractError(data);
-        if (!data.choices && (err?.code === 503 || err?.status === 'UNAVAILABLE')) {
-          data = await callCurrentProvider();
-          err = extractError(data);
-        }
         isRateLimited = isRL(err);
       }
 
@@ -1290,13 +1272,6 @@ export default async function handler(req, res) {
       // later in this same loop and from persisted memory on future turns.
       const cleanChoice = { role: choice.role, content: choice.content };
       if (choice.tool_calls) cleanChoice.tool_calls = choice.tool_calls;
-      // NVIDIA's kimi-k3 (the photo model) always "thinks" and wants that
-      // reasoning text sent back with its own tool calls. Keep it for that
-      // provider only, for this reply; it is removed again before the history
-      // is saved (see forSave) so Groq and Gemini never see it.
-      if (provider === 'nvidia-vision' && choice.tool_calls && typeof choice.reasoning_content === 'string') {
-        cleanChoice.reasoning_content = choice.reasoning_content;
-      }
       messages.push(cleanChoice);
 
       if (choice.tool_calls) {
@@ -1372,9 +1347,9 @@ export default async function handler(req, res) {
       }
 
       // no more tool calls — final answer
-      return res.status(200).json({ reply: choice.content, imageUrl: lastImageUrl, imageUrls: lastImageUrls, reactionEmoji: lastReactionEmoji, fileContent: pendingFile?.content, fileName: pendingFile?.filename, spreadsheetEdits: pendingSpreadsheetEdits, docxText: pendingDocxText, history: forSave(messages) });
+      return res.status(200).json({ reply: choice.content, imageUrl: lastImageUrl, imageUrls: lastImageUrls, reactionEmoji: lastReactionEmoji, fileContent: pendingFile?.content, fileName: pendingFile?.filename, spreadsheetEdits: pendingSpreadsheetEdits, docxText: pendingDocxText, history: messages });
     }
-    return res.status(200).json({ reply: "That needed more steps than I could finish in one go — try asking again, maybe broken into a smaller request.", imageUrl: lastImageUrl, imageUrls: lastImageUrls, reactionEmoji: lastReactionEmoji, fileContent: pendingFile?.content, fileName: pendingFile?.filename, spreadsheetEdits: pendingSpreadsheetEdits, docxText: pendingDocxText, history: forSave(messages) });
+    return res.status(200).json({ reply: "That needed more steps than I could finish in one go — try asking again, maybe broken into a smaller request.", imageUrl: lastImageUrl, imageUrls: lastImageUrls, reactionEmoji: lastReactionEmoji, fileContent: pendingFile?.content, fileName: pendingFile?.filename, spreadsheetEdits: pendingSpreadsheetEdits, docxText: pendingDocxText, history: messages });
   } catch (err) {
     await logError('agent', `Unhandled exception: ${err.message}`);
     return res.status(500).json({ error: err.message });

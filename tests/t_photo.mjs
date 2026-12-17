@@ -1,16 +1,17 @@
-// Photo requests: NVIDIA vision failure handling, Gemini backup, unreadable provider errors.
+// Photos are read in two steps: a small tool-free request describes the photo
+// (Groq vision -> Gemini -> NVIDIA kimi-k3), then the normal text chain answers.
 import assert from 'node:assert/strict';
 import { store, ttls, state } from '@vercel/kv';
 import agent from '../api/agent.js';
 
 const results = [];
 const test = async (name, fn) => { try { await fn(); results.push([name, 'PASS']); } catch (e) { results.push([name, 'FAIL: ' + (e.stack || e.message).split('\n').slice(0, 3).join(' | ')]); } };
-const choice = (content, tool_calls, extra = {}) => ({ choices: [{ message: { role: 'assistant', content, ...(tool_calls ? { tool_calls } : {}), ...extra }, finish_reason: tool_calls ? 'tool_calls' : 'stop' }] });
+const choice = (content, tool_calls) => ({ choices: [{ message: { role: 'assistant', content, ...(tool_calls ? { tool_calls } : {}) }, finish_reason: tool_calls ? 'tool_calls' : 'stop' }] });
 const tc = (name, args, id = 'c1') => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+const TOOBIG = { error: { code: 'rate_limit_exceeded', message: 'Request too large for model qwen/qwen3.8-27b on input tokens per minute (ITPM): Limit 7000, Requested 8221, please reduce your message size and try again.' } };
 const OWNER = 777;
 
-// script entries: a plain object = HTTP 200 body; { __status, body } = that HTTP status
-async function run({ body = {}, script = {}, groqVision = false } = {}) {
+async function run({ body = {}, script = {}, groqVision = true } = {}) {
   store.clear(); ttls.clear(); state.fail = false; state.hang = false; state.calls.length = 0;
   for (const k of ['NVIDIA_API_KEY', 'GEMINI_API_KEY', 'SERPER_API_KEY']) delete process.env[k];
   Object.assign(process.env, { GROQ_API_KEY: 'g-key-12345678', NVIDIA_API_KEY: 'n-key-12345678', GEMINI_API_KEY: 'm-key-12345678', DAILY_CHAT_ID: String(OWNER), LLM_TIMEOUT_MS: '300' });
@@ -33,67 +34,62 @@ async function run({ body = {}, script = {}, groqVision = false } = {}) {
   out.log = JSON.stringify([...store.entries()].filter(([k]) => k === 'errorlog'));
   return out;
 }
+const hasImage = r => JSON.stringify(r.messages).includes('data:image');
 
-await test('PHOTO: NVIDIA answers with an empty object -> Gemini reads the photo instead of an error', async () => {
-  const o = await run({ script: { nvidia: [{}, {}], gemini: [choice('a black Tentwo watch')] } });
-  assert.equal(o.body.reply, 'a black Tentwo watch');
-  assert.equal(o.n.nvidia, 1, 'no pointless retry on the failing vision model before Gemini');
-  assert.equal(o.n.gemini, 1);
-  assert.ok(JSON.stringify(o.reqs.gemini[0]).includes('data:image/jpeg;base64,AAAA'), 'Gemini was sent the photo');
+await test('Groq vision describes (no tools, small), then the TEXT model answers with the description and all tools', async () => {
+  const o = await run({ script: { groq: [choice('a black rubber-strap watch, face says TENTWO'), choice('That looks like a Tentwo watch.')] } });
+  assert.equal(o.body.reply, 'That looks like a Tentwo watch.'); assert.deepEqual(o.n, { groq: 2, nvidia: 0, gemini: 0 });
+  const [d, a] = o.reqs.groq;
+  assert.equal(d.model, 'vision-x'); assert.ok(hasImage(d)); assert.ok(!('tools' in d), 'description call carries no tool definitions');
+  assert.equal(a.model, 'openai/gpt-oss-120b'); assert.ok(!hasImage(a), 'image is not sent again'); assert.ok(Array.isArray(a.tools) && a.tools.length > 20);
+  assert.ok(JSON.stringify(a.messages).includes('TENTWO') && JSON.stringify(a.messages).includes('find this watch'));
 });
-await test('PHOTO: NVIDIA {detail} 404 -> real cause is logged with status and text', async () => {
-  const o = await run({ script: { nvidia: [{ __status: 404, body: { status: 404, title: 'Not Found', detail: 'Function not found for account' } }], gemini: [choice('ok')] } });
-  assert.equal(o.body.reply, 'ok');
-  assert.ok(o.log.includes('HTTP 404'), o.log); assert.ok(o.log.includes('Function not found for account'), o.log);
-  assert.ok(!o.log.includes('no error detail returned'), 'old useless message is gone');
+await test('the describe request includes the user\'s note and is far smaller than a full tool request', async () => {
+  const o = await run({ script: { groq: [choice('desc'), choice('done')] } });
+  const [d, a] = o.reqs.groq;
+  assert.ok(JSON.stringify(d.messages).includes('find this watch'));
+  assert.ok(JSON.stringify(a).length > 3 * JSON.stringify({ ...d, messages: d.messages.map(m => ({ ...m, content: 'x' })) }).length);
 });
-await test('PHOTO: NVIDIA works -> Gemini is not touched', async () => {
-  const o = await run({ script: { nvidia: [choice('kimi sees a watch')] } });
-  assert.equal(o.body.reply, 'kimi sees a watch'); assert.deepEqual(o.n, { groq: 0, nvidia: 1, gemini: 0 });
+await test('Groq says "Request too large" -> Gemini describes, Groq text model still answers', async () => {
+  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [choice('a watch with a skeleton dial')] } });
+  assert.equal(o.body.reply, 'final'); assert.deepEqual(o.n, { groq: 2, nvidia: 0, gemini: 1 });
+  assert.ok(hasImage(o.reqs.gemini[0]) && !('tools' in o.reqs.gemini[0]));
+  assert.ok(JSON.stringify(o.reqs.groq[1].messages).includes('skeleton dial'));
 });
-await test('PHOTO: NVIDIA and Gemini both fail -> plain message, never raw JSON, no crash', async () => {
-  const o = await run({ script: { nvidia: [{}, {}], gemini: [{}, {}, {}] } });
-  assert.equal(typeof o.body.reply, 'string'); assert.ok(!o.body.reply.includes('{'), o.body.reply);
+await test('no Groq vision model at all -> Gemini describes', async () => {
+  const o = await run({ groqVision: false, script: { gemini: [choice('desc from gemini')], groq: [choice('final')] } });
+  assert.equal(o.body.reply, 'final'); assert.equal(o.n.gemini, 1); assert.equal(o.n.groq, 1);
 });
-await test('PHOTO: NVIDIA rate limit -> Gemini (unchanged behaviour)', async () => {
-  const o = await run({ script: { nvidia: [{ error: { code: 429, message: 'slow down' } }], gemini: [choice('gem')] } });
-  assert.equal(o.body.reply, 'gem'); assert.equal(o.n.nvidia, 1);
+await test('Groq and Gemini both fail -> NVIDIA kimi-k3 describes (last resort)', async () => {
+  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [{ error: { code: 429, message: 'quota' } }], nvidia: [choice('kimi desc')] } });
+  assert.equal(o.body.reply, 'final'); assert.equal(o.reqs.nvidia[0].model, 'moonshotai/kimi-k3'); assert.ok(!('tools' in o.reqs.nvidia[0]));
 });
-await test('PHOTO with a Groq vision model: Groq answer, nothing else called', async () => {
-  const o = await run({ groqVision: true, script: { groq: [choice('groq sees it')] } });
-  assert.equal(o.body.reply, 'groq sees it'); assert.deepEqual(o.n, { groq: 1, nvidia: 0, gemini: 0 });
+await test('Gemini answers an unreadable {} while describing -> real cause logged, next provider used', async () => {
+  const o = await run({ script: { groq: [TOOBIG, choice('final')], gemini: [{}], nvidia: [choice('kimi desc')] } });
+  assert.equal(o.body.reply, 'final'); assert.ok(o.log.includes('HTTP 200 with no answer'), o.log); assert.ok(o.log.includes('describing a photo'));
 });
-await test('PHOTO tool call on NVIDIA: reasoning text is sent back, then removed from saved history', async () => {
-  const o = await run({ script: { nvidia: [choice('', [tc('calculate', { expression: '2+2' })], { reasoning_content: 'think: add' }), choice('four')] } });
-  assert.equal(o.body.reply, 'four'); assert.equal(o.n.nvidia, 2);
-  const echoed = o.reqs.nvidia[1].messages.find(m => m.role === 'assistant' && m.tool_calls);
-  assert.equal(echoed.reasoning_content, 'think: add', 'sent back to NVIDIA');
-  assert.ok(!JSON.stringify(o.body.history).includes('reasoning_content'), 'not saved to history');
+await test('every vision provider fails -> plain message, error logged, text chain NOT called', async () => {
+  const o = await run({ script: { groq: [TOOBIG], gemini: [{}], nvidia: [{ __status: 404, body: { detail: 'nope' } }] } });
+  assert.match(o.body.reply, /can't look at photos/); assert.ok(!o.body.reply.includes('{'));
+  assert.equal(o.n.groq, 1); assert.ok(o.log.includes('Gave up on a photo'), o.log);
 });
-await test('PHOTO tool call on NVIDIA without reasoning text: nothing added', async () => {
-  const o = await run({ script: { nvidia: [choice('', [tc('calculate', { expression: '2+2' })]), choice('four')] } });
-  const echoed = o.reqs.nvidia[1].messages.find(m => m.role === 'assistant' && m.tool_calls);
-  assert.ok(!('reasoning_content' in echoed));
-});
-await test('PHOTO: NVIDIA fails AFTER a tool call -> Gemini is NOT tried (it rejects another provider\'s tool turns)', async () => {
-  const o = await run({ script: { nvidia: [choice('', [tc('calculate', { expression: '2+2' })]), {}, {}], gemini: [choice('should not be used')] } });
-  assert.equal(o.n.gemini, 0); assert.ok(!String(o.body.reply).includes('should not be used'));
-});
-await test('TEXT chain: reasoning text from the regular NVIDIA text model is NOT echoed back', async () => {
-  const RL = { error: { code: 'rate_limit_exceeded', message: 'try again in 40s' } };
-  const o = await run({ body: { imageBase64: null }, script: { groq: [RL], nvidia: [choice('', [tc('calculate', { expression: '2+2' })], { reasoning_content: 'secret thoughts' }), choice('four')] } });
+await test('photo + tool call ("find it"): text model calls the tool; saved history has the description but no image data', async () => {
+  const o = await run({ script: { groq: [choice('a watch'), choice('', [tc('calculate', { expression: '2+2' })]), choice('four')] } });
   assert.equal(o.body.reply, 'four');
-  const echoed = o.reqs.nvidia[1].messages.find(m => m.role === 'assistant' && m.tool_calls);
-  assert.ok(!('reasoning_content' in echoed));
+  const h = JSON.stringify(o.body.history);
+  assert.ok(h.includes('a watch') && !h.includes('AAAA') && !h.includes('data:image'));
+});
+await test('photo answer step: Groq short rate limit still waits and retries (existing behaviour kept)', async () => {
+  const o = await run({ script: { groq: [choice('a watch'), { error: { code: 'rate_limit_exceeded', message: 'try again in 0.1s' } }, choice('ok after wait')] } });
+  assert.equal(o.body.reply, 'ok after wait'); assert.equal(o.n.groq, 3);
+});
+await test('TEXT message with no photo: nothing changes (one Groq call, no vision lookup)', async () => {
+  const o = await run({ body: { imageBase64: null }, script: { groq: [choice('hello')] } });
+  assert.equal(o.body.reply, 'hello'); assert.deepEqual(o.n, { groq: 1, nvidia: 0, gemini: 0 });
 });
 await test('TEXT: Groq answers {} (no answer, no error) -> real status logged, chain continues', async () => {
   const o = await run({ body: { imageBase64: null }, script: { groq: [{}, {}], nvidia: [{}], gemini: [{}] } });
-  assert.equal(typeof o.body.reply, 'string');
-  assert.ok(o.log.includes('HTTP 200 with no answer'), o.log);
-});
-await test('TEXT: a normal Groq answer is untouched by the new error wrapping', async () => {
-  const o = await run({ body: { imageBase64: null }, script: { groq: [choice('hello')] } });
-  assert.equal(o.body.reply, 'hello'); assert.deepEqual(o.n, { groq: 1, nvidia: 0, gemini: 0 });
+  assert.equal(typeof o.body.reply, 'string'); assert.ok(o.log.includes('HTTP 200 with no answer'), o.log);
 });
 
 const failed = results.filter(r => r[1] !== 'PASS');
